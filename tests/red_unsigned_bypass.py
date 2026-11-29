@@ -91,13 +91,13 @@ async def probe(bot_path):
 
 
 def main():
-    path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bot.py")
+    # Always probe the bot.py that sits next to this repo — no caller-supplied paths.
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bot.py")
     mod, r = asyncio.run(probe(path))
-    default_secret = getattr(mod, "WEBSUB_SECRET", None)
-    src = open(path, encoding="utf-8").read()
+    with open(path, encoding="utf-8") as fh:
+        src = fh.read()
 
-    print(f"--- {path}")
+    print(f"--- {os.path.basename(path)}")
     print(f"  unsigned POST      : http={r['unsigned_status']}  accepted={r['unsigned_accepted']}")
     print(f"  forged sha1 POST   : http={r['forged_status']}  accepted={r['forged_accepted']}")
     print(f"  verify foreign top.: http={r['verify_foreign_status']} activated={r['verify_foreign_activated']}")
