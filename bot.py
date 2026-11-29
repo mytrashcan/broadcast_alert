@@ -2,6 +2,7 @@ import os
 import re
 import hmac
 import hashlib
+import secrets
 import logging
 import asyncio
 import random
@@ -22,7 +23,9 @@ YOUTUBE_CHANNEL_URL = os.getenv("YOUTUBE_CHANNEL_URL", "https://www.youtube.com/
 YOUTUBE_CHANNEL_ID = os.getenv("YOUTUBE_CHANNEL_ID", "")
 WEBHOOK_PORT = int(os.getenv("WEBHOOK_PORT", "0"))
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").rstrip("/")
-WEBSUB_SECRET = os.getenv("WEBSUB_SECRET", "bcalert-secret")
+# 공개된 기본값을 쓰면 누구나 서명을 위조할 수 있으므로, 미설정 시 실행마다 무작위 시크릿을 만든다.
+# (시작할 때마다 hub에 재구독하면서 이 값을 다시 전달하므로 동작에는 문제가 없다.)
+WEBSUB_SECRET = os.getenv("WEBSUB_SECRET", "").strip() or secrets.token_hex(32)
 BACKUP_INTERVAL = int(os.getenv("BACKUP_INTERVAL", "300"))
 ALERT_MESSAGE = os.getenv("ALERT_MESSAGE", "🐷 **{channel_name}님이 방송을 시작했습니다!** 🐷")
 ALERT_ROLE_ID = os.getenv("ALERT_ROLE_ID", "")
@@ -398,6 +401,9 @@ class AlertBot(commands.Bot):
         challenge = request.query.get("hub.challenge", "")
         topic = request.query.get("hub.topic", "")
         log.info(f"WebSub verification: mode={mode} topic={topic}")
+        if topic != self._websub_topic():
+            log.warning("WebSub verification for unexpected topic — rejecting")
+            return web.Response(status=404)
         if mode == "subscribe":
             self._websub_active = True
             log.info("WebSub subscription confirmed!")
@@ -406,17 +412,25 @@ class AlertBot(commands.Bot):
     async def _websub_notify(self, request: web.Request) -> web.Response:
         body = await request.read()
 
-        if WEBSUB_SECRET:
-            sig_header = request.headers.get("X-Hub-Signature", "")
-            if sig_header.startswith("sha1="):
-                expected = hmac.new(WEBSUB_SECRET.encode(), body, hashlib.sha1).hexdigest()
-                if not hmac.compare_digest(sig_header[5:], expected):
-                    log.warning("WebSub: invalid HMAC signature — ignoring")
-                    return web.Response(status=200)
+        if not self._valid_websub_signature(request.headers.get("X-Hub-Signature", ""), body):
+            # WebSub 명세상 서명이 틀려도 2xx로 응답하고 내용만 버린다.
+            log.warning("WebSub: missing or invalid HMAC signature — ignoring")
+            return web.Response(status=200)
 
         log.info(f"WebSub notification received ({len(body)} bytes)")
         asyncio.create_task(self._process_feed(body))
         return web.Response(status=200)
+
+    @staticmethod
+    def _valid_websub_signature(sig_header: str, body: bytes) -> bool:
+        algo, sep, digest = sig_header.partition("=")
+        if not sep or algo not in ("sha1", "sha256", "sha384", "sha512"):
+            return False
+        expected = hmac.new(WEBSUB_SECRET.encode(), body, getattr(hashlib, algo)).hexdigest()
+        return hmac.compare_digest(digest.lower(), expected)
+
+    def _websub_topic(self) -> str:
+        return f"https://www.youtube.com/xml/feeds/videos.xml?channel_id={self.resolved_channel_id}"
 
     async def _process_feed(self, body: bytes):
         try:
@@ -458,16 +472,14 @@ class AlertBot(commands.Bot):
     # ── WebSub Subscription Management ──
 
     async def _subscribe_websub(self):
-        topic = f"https://www.youtube.com/xml/feeds/videos.xml?channel_id={self.resolved_channel_id}"
         data = {
             "hub.callback": f"{WEBHOOK_URL}/webhook",
-            "hub.topic": topic,
+            "hub.topic": self._websub_topic(),
             "hub.verify": "async",
             "hub.mode": "subscribe",
             "hub.lease_seconds": "864000",
+            "hub.secret": WEBSUB_SECRET,
         }
-        if WEBSUB_SECRET:
-            data["hub.secret"] = WEBSUB_SECRET
 
         try:
             async with self.http_session.post(PUBSUBHUBBUB_HUB, data=data) as resp:
