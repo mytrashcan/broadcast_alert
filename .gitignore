@@ -7,3 +7,4 @@ debug_*.py
 debug_*.txt
 quick_test.py
 .claude/
+state/

@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import hmac
 import hashlib
 import logging
@@ -7,6 +8,7 @@ import asyncio
 import random
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
+from pathlib import Path
 
 import aiohttp
 from aiohttp import web
@@ -26,6 +28,17 @@ WEBSUB_SECRET = os.getenv("WEBSUB_SECRET", "bcalert-secret")
 BACKUP_INTERVAL = int(os.getenv("BACKUP_INTERVAL", "300"))
 ALERT_MESSAGE = os.getenv("ALERT_MESSAGE", "🐷 **{channel_name}님이 방송을 시작했습니다!** 🐷")
 ALERT_ROLE_ID = os.getenv("ALERT_ROLE_ID", "")
+
+STATE_DIR = Path(__file__).resolve().parent / "state"
+STREAMS_FILE = STATE_DIR / "streams.jsonl"
+STREAMER_NAME = os.getenv("STREAMER_NAME", "박미소")
+STOCK_CODE = os.getenv("STOCK_CODE", "042700")
+STOCK_NAME = "한미반도체"
+WEEKDAY_KO = ["월", "화", "수", "목", "금", "토", "일"]
+NAVER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+    "Referer": "https://finance.naver.com/",
+}
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("bcalert")
@@ -320,6 +333,131 @@ async def verify_video_is_live(session: aiohttp.ClientSession, video_id: str) ->
     return _extract_from_video_page(text, video_id)
 
 
+# ── Stream history / !방송안키나 helpers ──
+
+def record_stream(title: str) -> None:
+    """방송 시작 감지 시 KST 시각·제목을 state/streams.jsonl에 남긴다."""
+    try:
+        STATE_DIR.mkdir(exist_ok=True)
+        with STREAMS_FILE.open("a", encoding="utf-8") as f:
+            payload = {"ts": datetime.now(KST).isoformat(timespec="seconds"), "title": title}
+            f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except OSError as e:
+        log.warning(f"record_stream failed: {e}")
+
+
+def load_stream_history() -> list[dict]:
+    if not STREAMS_FILE.exists():
+        return []
+    out = []
+    for line in STREAMS_FILE.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            d = json.loads(line)
+            d["dt"] = datetime.fromisoformat(d["ts"]).astimezone(KST)
+            out.append(d)
+        except (ValueError, KeyError):
+            continue
+    out.sort(key=lambda x: x["dt"])
+    return out
+
+
+def stream_stats(now: datetime | None = None) -> dict:
+    """마지막 방송 이후 일수와 오늘 방송 킬 확률(최근 8주 같은 요일 빈도)을 계산."""
+    now = now or datetime.now(KST)
+    hist = load_stream_history()
+    today = now.date()
+    by_day = {}
+    for h in hist:
+        by_day[h["dt"].date()] = h  # 그날 마지막 기록이 남는다
+    if not hist:
+        return {"has_history": False, "today_streamed": False}
+
+    last = hist[-1]
+    last_day = last["dt"].date()
+    days_since = (today - last_day).days
+    weekday = today.weekday()
+    window_start = today - timedelta(days=56)
+    same_total = same_hits = 0
+    for i in range(57):
+        d = window_start + timedelta(days=i)
+        if d.weekday() == weekday:
+            same_total += 1
+            if d in by_day:
+                same_hits += 1
+    all_hits = sum(1 for d in by_day if d >= window_start)
+    prob = (same_hits / same_total) if same_total else (all_hits / 57)
+    return {
+        "has_history": True,
+        "last_dt": last["dt"],
+        "last_title": last.get("title", ""),
+        "days_since": days_since,
+        "today_streamed": today in by_day,
+        "prob_pct": round(prob * 100),
+        "weekday_ko": WEEKDAY_KO[weekday],
+        "same_hits": same_hits,
+        "same_total": same_total,
+        "all_pct": round(all_hits / 57 * 100),
+        "missed_streak": 0 if today in by_day else days_since,
+    }
+
+
+def _to_int(value) -> int | None:
+    try:
+        return int(str(value).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return None
+
+
+async def fetch_hanmi_stock(session: aiohttp.ClientSession | None) -> dict | None:
+    """네이버 금융에서 한미반도체 현재가·전일 대비·52주 고점 대비를 읽는다."""
+    if session is None:
+        return None
+    timeout = aiohttp.ClientTimeout(total=10)
+    try:
+        async with session.get(
+            f"https://polling.finance.naver.com/api/realtime/domestic/stock/{STOCK_CODE}",
+            headers=NAVER_HEADERS,
+            timeout=timeout,
+        ) as resp:
+            if resp.status != 200:
+                log.warning(f"Stock realtime status {resp.status}")
+                return None
+            data = (await resp.json())["datas"][0]
+        async with session.get(
+            f"https://m.stock.naver.com/api/stock/{STOCK_CODE}/integration",
+            headers=NAVER_HEADERS,
+            timeout=timeout,
+        ) as resp:
+            if resp.status != 200:
+                log.warning(f"Stock integration status {resp.status}")
+                return None
+            total = (await resp.json()).get("totalInfos") or []
+    except Exception as e:
+        log.warning(f"Stock fetch failed: {e}")
+        return None
+
+    price = _to_int(data.get("closePrice"))
+    if price is None:
+        return None
+    high52 = next((_to_int(i.get("value")) for i in total if i.get("code") == "highPriceOf52Weeks"), None)
+    result = {
+        "name": data.get("stockName") or STOCK_NAME,
+        "code": STOCK_CODE,
+        "price": price,
+        "prev_diff": _to_int(data.get("compareToPreviousClosePrice")),
+        "ratio": data.get("fluctuationsRatio"),
+        "traded_at": (data.get("localTradedAt") or "")[:10],
+        "high52": high52,
+    }
+    if high52:
+        result["vs_high_diff"] = price - high52
+        result["vs_high_pct"] = (price - high52) / high52 * 100
+    return result
+
+
 class AlertBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
@@ -453,6 +591,7 @@ class AlertBot(commands.Bot):
             self.is_live = True
             self.current_video_id = video_id
             await self._send_alert(info)
+            record_stream(info.get("title", ""))
             log.info(f"[WebSub] LIVE alert sent: {info.get('title')}")
 
     # ── WebSub Subscription Management ──
@@ -497,6 +636,7 @@ class AlertBot(commands.Bot):
                     self.is_live = True
                     self.current_video_id = vid
                     await self._send_alert(info)
+                    record_stream(info.get("title", ""))
                     log.info(f"[Backup] LIVE alert sent: {info.get('title')}")
             else:
                 if self.is_live:
@@ -606,6 +746,63 @@ async def cmd_check(ctx):
         await ctx.send(f"🐷 방송 중: **{info.get('title')}** 🐷\n{info.get('url')}")
     else:
         await ctx.send("❌ 현재 방송 중이 아닙니다.")
+
+
+def format_no_stream_message(st: dict, stock: dict | None) -> str:
+    """!방송안키나 응답 본문을 만든다(순수 함수라 테스트에서 그대로 호출한다)."""
+    lines = []
+    if st.get("has_history"):
+        last = st["last_dt"]
+        if st["today_streamed"]:
+            lines.append(f"🐷 {STREAMER_NAME}님은 **오늘 방송을 켰습니다** ({last.strftime('%H:%M')})")
+        else:
+            lines.append(f"🐷 {STREAMER_NAME}님, **방송 안 키는 지 {st['days_since']}일째**")
+        last_txt = f"마지막 방송: {last.strftime('%m/%d %H:%M')}"
+        title = (st.get("last_title") or "").strip()
+        if title:
+            last_txt += f" 「{title}」"
+        lines.append(last_txt)
+        lines.append(
+            f"📊 오늘 방송 킬 확률: **{st['prob_pct']}%** "
+            f"(최근 8주 {st['weekday_ko']}요일 {st['same_total']}일 중 {st['same_hits']}일 방송)"
+        )
+    else:
+        lines.append("📊 방송 기록이 아직 없어 확률을 계산할 수 없습니다.")
+
+    if stock:
+        traded = stock.get("traded_at") or ""
+        day = f"{traded[5:7]}/{traded[8:10]}" if len(traded) >= 10 else "최근"
+        head = f"📉 {stock['name']}({stock['code']}) {day} 종가 **{stock['price']:,}원**"
+        if stock.get("ratio") is not None:
+            diff = stock.get("prev_diff")
+            diff_txt = f"{diff:+,}원" if diff is not None else ""
+            head += f" (전일 대비 {diff_txt} · {stock['ratio']}%)"
+        lines.append(head)
+        if stock.get("high52"):
+            lines.append(
+                f"52주 고점 {stock['high52']:,}원 대비 **{stock['vs_high_pct']:.1f}%** "
+                f"({stock['vs_high_diff']:+,}원)"
+            )
+    else:
+        lines.append("📉 한미반도체 주가 조회 실패")
+
+    if st.get("has_history") and not st["today_streamed"]:
+        nxt = st["days_since"] + 1
+        taunts = [
+            f"🐷 방송 좀 켜라 — 오늘도 안 키면 {nxt}일째다",
+            f"⏰ 어서 켜라. 안 켜면 내일 {nxt}일째 찍힌다 🐷",
+            f"📢 {STREAMER_NAME}님 방송 키실 시간입니다",
+        ]
+        lines.append(random.choice(taunts))
+    return "\n".join(lines)
+
+
+@bot.command(name="방송안키나")
+async def cmd_no_stream(ctx):
+    """며칠째 방송 안 켰는지 + 오늘 킬 확률 + 한미반도체 52주 고점 대비."""
+    st = stream_stats(datetime.now(KST))
+    stock = await fetch_hanmi_stock(bot.http_session)
+    await ctx.send(format_no_stream_message(st, stock))
 
 
 @bot.command(name="예정")
