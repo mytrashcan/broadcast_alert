@@ -404,6 +404,99 @@ def stream_stats(now: datetime | None = None) -> dict:
     }
 
 
+def stream_overall_stats(now: datetime | None = None) -> dict:
+    """!방송통계용: 시작 시각 분포·최장 연속 방송·최장 휴방·요일 분포를 계산."""
+    now = now or datetime.now(KST)
+    hist = load_stream_history()
+    if not hist:
+        return {"has_history": False}
+    by_day: dict = {}
+    for h in hist:
+        by_day.setdefault(h["dt"].date(), h)  # 그날 첫 감지 시각
+    days = sorted(by_day)
+    start_minutes = sorted(dt["dt"].hour * 60 + dt["dt"].minute for dt in by_day.values())
+    n = len(start_minutes)
+
+    longest_run = 1
+    run_from = run_to = days[0]
+    cur_start = days[0]
+    run_len = 1
+    for a, b in zip(days, days[1:]):
+        if (b - a).days == 1:
+            run_len += 1
+        else:
+            if run_len > longest_run:
+                longest_run, run_from, run_to = run_len, cur_start, a
+            cur_start, run_len = b, 1
+    if run_len > longest_run:
+        longest_run, run_from, run_to = run_len, cur_start, days[-1]
+
+    longest_gap = gap_from = gap_to = 0
+    for a, b in zip(days, days[1:]):
+        gap = (b - a).days - 1
+        if gap and gap >= longest_gap:
+            longest_gap = gap
+            gap_from = a + timedelta(days=1)
+            gap_to = b - timedelta(days=1)
+
+    weekday_counts = {}
+    for d in days:
+        weekday_counts[d.weekday()] = weekday_counts.get(d.weekday(), 0) + 1
+    top_weekday = max(weekday_counts.items(), key=lambda kv: (kv[1], -kv[0]))
+
+    recent = [d for d in days if d >= now.date() - timedelta(days=29)]
+    return {
+        "has_history": True,
+        "total_days": n,
+        "first_day": days[0],
+        "last_day": days[-1],
+        "span_days": (days[-1] - days[0]).days + 1,
+        "start_median": start_minutes[n // 2],
+        "start_p25": start_minutes[int((n - 1) * 0.25)],
+        "start_p75": start_minutes[int((n - 1) * 0.75)],
+        "recent30_days": len(recent),
+        "longest_run": longest_run,
+        "run_from": run_from,
+        "run_to": run_to,
+        "longest_gap": longest_gap,
+        "gap_from": gap_from,
+        "gap_to": gap_to,
+        "top_weekday": top_weekday[0],
+        "top_weekday_count": top_weekday[1],
+    }
+
+
+def _fmt_hhmm(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def _fmt_md(d) -> str:
+    return f"{d.month}/{d.day:02d}"
+
+
+def format_stream_summary_message(st: dict) -> str:
+    """!방송통계 응답 본문."""
+    if not st.get("has_history"):
+        return "📊 아직 방송 기록이 없어 통계를 낼 수 없습니다."
+    rate = round(st["total_days"] / st["span_days"] * 100)
+    r30 = round(st["recent30_days"] / 30 * 100)
+    lines = [
+        f"📊 {STREAMER_NAME}님 방송 통계 ({_fmt_md(st['first_day'])}~{_fmt_md(st['last_day'])} · {st['total_days']}일 기록)",
+        f"🕘 보통 시작 시각 **{_fmt_hhmm(st['start_median'])}** (절반이 {_fmt_hhmm(st['start_p25'])}~{_fmt_hhmm(st['start_p75'])} 사이)",
+        f"📅 최근 30일: **{st['recent30_days']}일** 방송 ({r30}%)",
+        f"🔥 최장 연속 방송: **{st['longest_run']}일** ({_fmt_md(st['run_from'])}~{_fmt_md(st['run_to'])})",
+    ]
+    if st["longest_gap"]:
+        lines.append(
+            f"💤 최장 휴방: **{st['longest_gap']}일** ({_fmt_md(st['gap_from'])}~{_fmt_md(st['gap_to'])})"
+        )
+    lines.append(
+        f"🏆 방송 많이 한 요일: {WEEKDAY_KO[st['top_weekday']]}요일 ({st['top_weekday_count']}일)"
+    )
+    lines.append(f"📌 전체: {st['total_days']}일 / {st['span_days']}일 ({rate}%)")
+    return "\n".join(lines)
+
+
 def _to_int(value) -> int | None:
     try:
         return int(str(value).replace(",", "").strip())
@@ -803,6 +896,12 @@ async def cmd_no_stream(ctx):
     st = stream_stats(datetime.now(KST))
     stock = await fetch_hanmi_stock(bot.http_session)
     await ctx.send(format_no_stream_message(st, stock))
+
+
+@bot.command(name="방송통계")
+async def cmd_stream_summary(ctx):
+    """시작 시각 분포·최장 연속 방송·최장 휴방·요일 분포 요약."""
+    await ctx.send(format_stream_summary_message(stream_overall_stats()))
 
 
 @bot.command(name="예정")
